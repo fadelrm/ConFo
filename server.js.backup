@@ -1,0 +1,298 @@
+// Backend proxy server untuk handle image generation
+// Mengatasi CORS error dan menyembunyikan API key
+
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+
+// Load environment variables
+dotenv.config();
+
+const app = express();
+const port = process.env.BACKEND_PORT || 5000;
+
+// 1. Izinkan CORS agar React bisa memanggil server ini
+// Support development dan production origins
+const allowedOrigins = [
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:3000',
+  // Production origins - akan di-set via environment variable
+  process.env.FRONTEND_URL,
+  process.env.ALLOWED_ORIGINS?.split(',')
+].filter(Boolean).flat();
+
+app.use(cors({
+  origin: (origin, callback) => {
+    // Allow requests with no origin (mobile apps, Postman, etc.)
+    if (!origin) return callback(null, true);
+    
+    // Check if origin is in allowed list
+    if (allowedOrigins.includes(origin) || allowedOrigins.some(allowed => origin.startsWith(allowed))) {
+      callback(null, true);
+    } else {
+      // In production, allow any origin if FRONTEND_URL not set (for flexibility)
+      if (process.env.NODE_ENV === 'production' && !process.env.FRONTEND_URL) {
+        callback(null, true);
+      } else {
+        callback(new Error('Not allowed by CORS'));
+      }
+    }
+  },
+  credentials: true
+}));
+
+// 2. Izinkan server membaca JSON dari body request
+app.use(express.json());
+
+// 3. Ambil OpenRouter API Key dari .env (optional, can also be provided via header from frontend)
+// Priority: OPENROUTER_API_KEY from .env, or from X-OpenRouter-API-Key header
+const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+
+// Note: API key can also be provided via X-OpenRouter-API-Key header (BYOK support)
+if (!OPENROUTER_API_KEY) {
+  console.warn('\n⚠️  WARNING: OPENROUTER_API_KEY tidak ditemukan di .env');
+  console.warn('   Backend will use API key from frontend (X-OpenRouter-API-Key header)');
+  console.warn('   For server-side default, add OPENROUTER_API_KEY to .env file\n');
+}
+
+// 4. Buat endpoint untuk dipanggil oleh React (menggunakan OpenRouter API)
+app.post('/api/generate-image', async (req, res) => {
+  const { prompt, aspectRatio = '1:1' } = req.body; // Ambil prompt dan aspectRatio dari React
+
+  if (!prompt) {
+    return res.status(400).json({ error: { message: 'Prompt tidak boleh kosong' } });
+  }
+
+  // Get API key from header (BYOK) or from environment variable
+  const apiKey = req.headers['x-openrouter-api-key'] || OPENROUTER_API_KEY;
+
+  if (!apiKey) {
+    console.error('OpenRouter API key tidak ditemukan');
+    return res.status(500).json({ 
+      error: { 
+        message: 'Server error: OpenRouter API key tidak dikonfigurasi. Pastikan OPENROUTER_API_KEY ada di .env file atau berikan API key via Settings.' 
+      } 
+    });
+  }
+
+  // Map aspect ratio to DALL-E 3 format
+  const aspectRatioMap = {
+    '1:1': '1024x1024',
+    '16:9': '1792x1024',
+    '9:16': '1024x1792',
+    '4:3': '1024x1024', // DALL-E 3 doesn't support 4:3, use 1:1
+    '3:4': '1024x1024'  // DALL-E 3 doesn't support 3:4, use 1:1
+  };
+  
+  const size = aspectRatioMap[aspectRatio] || '1024x1024';
+
+  // Use OpenAI DALL-E 3 API directly (OpenRouter key may work if it has OpenAI access)
+  // This is more reliable than trying GPT-5 Image Mini via chat completions
+  const url = 'https://api.openai.com/v1/images/generations';
+  
+  const payload = {
+    model: 'dall-e-3',
+    prompt: prompt,
+    n: 1,
+    size: size,
+    quality: 'standard',
+    response_format: 'b64_json' // Return base64 directly to avoid CORS
+  };
+
+  try {
+    // Call OpenAI DALL-E 3 API directly
+    // OpenRouter API key may work if it has OpenAI access, otherwise use OpenAI key directly
+    console.log('Calling OpenAI DALL-E 3 API for image generation...');
+    const apiResponse = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(payload)
+    });
+
+    // Check response status and content type
+    const contentType = apiResponse.headers.get('content-type');
+    let data;
+    
+    if (contentType && contentType.includes('application/json')) {
+      const text = await apiResponse.text();
+      if (!text) {
+        console.error('Empty response from OpenAI API');
+        return res.status(500).json({ 
+          error: { 
+            message: 'Empty response from OpenAI API. Check API key and quota. Make sure you have access to DALL-E 3.' 
+          } 
+        });
+      }
+      
+      try {
+        data = JSON.parse(text);
+      } catch (parseError) {
+        console.error('Failed to parse OpenAI API response:', parseError);
+        console.error('Response text:', text.substring(0, 500));
+        return res.status(500).json({ 
+          error: { 
+            message: `Failed to parse API response: ${parseError.message}` 
+          } 
+        });
+      }
+    } else {
+      // Non-JSON response (shouldn't happen, but handle it)
+      const text = await apiResponse.text();
+      console.error('Non-JSON response from OpenAI API:', text.substring(0, 500));
+      return res.status(apiResponse.status).json({ 
+        error: { 
+          message: `Unexpected response format from OpenAI API: ${text.substring(0, 200)}` 
+        } 
+      });
+    }
+
+    if (!apiResponse.ok) {
+      // Kirim error dari OpenRouter API kembali ke frontend
+      console.error('Error dari OpenRouter API:', data.error || data);
+      return res.status(apiResponse.status).json({
+        error: data.error || { message: `API error: ${apiResponse.statusText}` }
+      });
+    }
+
+    // OpenRouter Chat Completions returns: { choices: [{ message: { images: [{ image_url: { url: "..." } }] } }] }
+    // Convert to format expected by frontend
+    if (data.choices && data.choices.length > 0) {
+      const message = data.choices[0].message;
+      
+      // Check for images in response
+      if (message.images && message.images.length > 0) {
+        const imageData = message.images[0];
+        
+        // Get image URL
+        const imageUrl = imageData.image_url?.url || imageData.url;
+        
+        if (imageUrl) {
+          // Fetch image from URL and convert to base64
+          try {
+            const imageResponse = await fetch(imageUrl);
+            if (!imageResponse.ok) {
+              throw new Error(`Failed to fetch image: ${imageResponse.statusText}`);
+            }
+            
+            const imageBuffer = await imageResponse.arrayBuffer();
+            const base64Image = Buffer.from(imageBuffer).toString('base64');
+            
+            return res.json({
+              generatedImages: [{
+                image: {
+                  imageBytes: base64Image
+                }
+              }]
+            });
+          } catch (fetchError) {
+            console.error('Error fetching image from URL:', fetchError);
+            // Return URL as fallback
+            return res.json({
+              generatedImages: [{
+                imageUrl: imageUrl
+              }]
+            });
+          }
+        }
+      }
+      
+      // Check for base64 image data if available
+      if (message.image_b64) {
+        return res.json({
+          generatedImages: [{
+            image: {
+              imageBytes: message.image_b64
+            }
+          }]
+        });
+      }
+    }
+    
+    // Fallback: return error if no image found
+    console.error('OpenRouter response structure:', JSON.stringify(data, null, 2));
+    return res.status(500).json({
+      error: {
+        message: 'No image data found in OpenRouter response. Check backend logs for details.'
+      }
+    });
+
+  } catch (error) {
+    console.error('Error di server backend:', error);
+    console.error('Error stack:', error.stack);
+    res.status(500).json({ 
+      error: { 
+        message: `Server internal error: ${error.message || 'Unknown error'}` 
+      } 
+    });
+  }
+});
+
+// Endpoint to fetch image from URL and convert to base64 (for CORS handling)
+app.post('/api/fetch-image', async (req, res) => {
+  const { url } = req.body;
+  
+  if (!url) {
+    return res.status(400).json({ error: { message: 'URL tidak boleh kosong' } });
+  }
+  
+  try {
+    const imageResponse = await fetch(url);
+    if (!imageResponse.ok) {
+      return res.status(imageResponse.status).json({ 
+        error: { message: `Failed to fetch image: ${imageResponse.statusText}` } 
+      });
+    }
+    
+    const arrayBuffer = await imageResponse.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    const base64 = buffer.toString('base64');
+    
+    res.json({ base64, image: base64 });
+  } catch (error) {
+    console.error('Error fetching image:', error);
+    res.status(500).json({ 
+      error: { 
+        message: `Server error: ${error.message || 'Unknown error'}` 
+      } 
+    });
+  }
+});
+
+// Health check endpoint
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', message: 'Backend proxy server is running' });
+});
+
+const server = app.listen(port, '0.0.0.0', () => {
+  console.log('\n✅ ============================================');
+  console.log(`🚀 Backend proxy server running at http://0.0.0.0:${port}`);
+  console.log(`📝 OpenRouter API Key Status: ${OPENROUTER_API_KEY ? '✅ Found (server-side)' : '⚠️  Using client-side key (BYOK)'}`);
+  console.log(`🌐 Environment: ${process.env.NODE_ENV || 'development'}`);
+  console.log(`🔗 Allowed Origins: ${allowedOrigins.length > 0 ? allowedOrigins.join(', ') : 'All (production mode)'}`);
+  console.log('✅ ============================================\n');
+  console.log('💡 Tips:');
+  console.log('   - Image generation uses OpenRouter API (DALL-E 3)');
+  console.log('   - Keep this terminal open while using the app');
+  console.log('   - Frontend should connect to: http://localhost:5000/api');
+  console.log('   - In production, use PM2 or Systemd to run as service');
+  console.log('   - Press Ctrl+C to stop the server\n');
+});
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`\n❌ ERROR: Port ${port} is already in use!`);
+    console.error('\n📝 Cara memperbaiki:');
+    console.error(`   1. Ganti port di .env: BACKEND_PORT=${port + 1}`);
+    console.error('   2. Atau stop aplikasi lain yang menggunakan port ini');
+    console.error('   3. Atau ganti port secara manual di server.js\n');
+  } else {
+    console.error('\n❌ ERROR:', err.message);
+  }
+  process.exit(1);
+});
+

@@ -1,0 +1,43 @@
+# Systemd Service File for Content Forge AI Backend API
+# Place this file at: /etc/systemd/system/content-forge-ai-api.service
+# 
+# Installation:
+# 1. Copy this file: sudo cp content-forge-ai-api.service /etc/systemd/system/
+# 2. Edit paths: sudo nano /etc/systemd/system/content-forge-ai-api.service
+# 3. Reload systemd: sudo systemctl daemon-reload
+# 4. Enable service: sudo systemctl enable content-forge-ai-api
+# 5. Start service: sudo systemctl start content-forge-ai-api
+# 6. Check status: sudo systemctl status content-forge-ai-api
+#
+# Commands:
+# - Start: sudo systemctl start content-forge-ai-api
+# - Stop: sudo systemctl stop content-forge-ai-api
+# - Restart: sudo systemctl restart content-forge-ai-api
+# - Status: sudo systemctl status content-forge-ai-api
+# - Logs: sudo journalctl -u content-forge-ai-api -f
+
+[Unit]
+Description=Content Forge AI Backend API Server
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+# Change to your deployment directory
+WorkingDirectory=/path/to/content-forge-ai-v2
+# Change to your Node.js path (find with: which node)
+ExecStart=/usr/bin/node /path/to/content-forge-ai-v2/server.js
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=content-forge-ai-api
+
+# Environment variables (or use .env file)
+Environment="NODE_ENV=production"
+Environment="BACKEND_PORT=5000"
+# Environment="GEMINI_API_KEY=your-key-here"  # Or use .env file
+
+[Install]
+WantedBy=multi-user.target
+
